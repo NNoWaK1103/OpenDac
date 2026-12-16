@@ -23,7 +23,16 @@ import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
  private lateinit var controller: BluetoothController
- private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { controller.refreshPaired() }
+ private var scanAfterPermission = false
+ private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+  controller.permissionResult()
+  if (scanAfterPermission) controller.scan()
+  scanAfterPermission = false
+ }
+ private fun findDevice() {
+  if (controller.scanning) { controller.stopScan(); controller.refreshPaired(); return }
+  if (!controller.canScan()) { scanAfterPermission = true; permissions.launch(controller.permissions()) } else controller.scan()
+ }
  override fun onCreate(savedInstanceState: Bundle?) {
   super.onCreate(savedInstanceState)
   enableEdgeToEdge()
@@ -31,7 +40,7 @@ class MainActivity : ComponentActivity() {
   val prefs = getSharedPreferences("eq", MODE_PRIVATE)
   setContent {
    MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF75E3CB), background = Color(0xFF101719), surface = Color(0xFF192326), onSurface = Color(0xFFE0ECE9))) {
-    OpenDac(controller, requestPermission = { permissions.launch(controller.permissions()) }, share = {
+    OpenDac(controller, requestPermission = { permissions.launch(controller.permissions()) }, findDevice = { findDevice() }, share = {
      startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT,controller.report()) }, "Share Bluetooth report"))
     }, initialBands = remember { decode(prefs.getString("bands",null)) }, saveBands = { bands -> prefs.edit().putString("bands",encode(bands)).apply() })
    }
@@ -46,7 +55,7 @@ private fun decode(data: String?): List<Band> = try {
  List(a.length()) { val b = a.getJSONObject(it); Band(b.getDouble("hz"),b.getDouble("gain"),b.getDouble("q")) }
 } catch (_: Exception) { EqPreview.flat }
 @Composable
-private fun OpenDac(c: BluetoothController,requestPermission: () -> Unit,share: () -> Unit,initialBands: List<Band>,saveBands: (List<Band>) -> Unit) {
+private fun OpenDac(c: BluetoothController,requestPermission: () -> Unit,findDevice: () -> Unit,share: () -> Unit,initialBands: List<Band>,saveBands: (List<Band>) -> Unit) {
  var tab by remember { mutableIntStateOf(0) }
  var bands by remember { mutableStateOf(initialBands) }
  var chosen by remember { mutableIntStateOf(0) }
@@ -55,7 +64,7 @@ private fun OpenDac(c: BluetoothController,requestPermission: () -> Unit,share: 
   NavigationBar { listOf("Device","Equalizer","Diagnostics").forEachIndexed { i,name -> NavigationBarItem(selected = tab == i,onClick = { tab = i },icon = { Text(listOf("◉","≋","☷")[i],style = MaterialTheme.typography.titleLarge) },label = { Text(name) }) } }
  }) { padding ->
   LazyColumn(Modifier.fillMaxSize().padding(padding).padding(horizontal = 20.dp),verticalArrangement = Arrangement.spacedBy(12.dp),contentPadding = PaddingValues(vertical = 16.dp)) {
-   item { Text("OpenDAC",style = MaterialTheme.typography.headlineLarge); Text("BTR13 / Bluetooth lab • v0.1",color = MaterialTheme.colorScheme.primary,style = MaterialTheme.typography.labelLarge) }
+   item { Text("OpenDAC",style = MaterialTheme.typography.headlineLarge); Text("BTR13 / Bluetooth lab • v0.1.1",color = MaterialTheme.colorScheme.primary,style = MaterialTheme.typography.labelLarge) }
    when(tab) {
     0 -> {
      item { Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(18.dp),verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -70,13 +79,16 @@ private fun OpenDac(c: BluetoothController,requestPermission: () -> Unit,share: 
      } } }
      item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       Button(onClick = requestPermission) { Text("Permissions") }
-      Button(onClick = { if(c.scanning) c.stopScan() else c.scan() }) { Text(if(c.scanning) "Stop scan" else "Find BTR13") }
+      Button(onClick = findDevice) { Text(if(c.scanning) "Stop scan" else "Find BTR13") }
      } }
      item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton(onClick = { c.refreshPaired() }) { Text("Paired devices") }; OutlinedButton(onClick = { c.disconnect() }) { Text("Disconnect") } } }
-     if(c.devices.isEmpty()) item { Text("Pair your BTR13 in Android Bluetooth settings, set its switch to BT, then tap Find BTR13.") }
-     items(c.devices,key = { it.address }) { d ->
+     item { Text("Paired devices and BTR13 matches",style = MaterialTheme.typography.titleMedium); Text("Choose your DAC even if its name is different. Paired audio does not require a new BLE advertisement.",style = MaterialTheme.typography.bodySmall) }
+     val visible = c.devices.filter { it.bonded || Protocol.isBtr13(it.name) || c.showAllNearby }
+     item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp),verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) { Checkbox(checked = c.showAllNearby,onCheckedChange = { c.showAllNearby = it }); Text("Show all nearby BLE devices (${c.devices.count { !it.bonded }})") } }
+     if(visible.isEmpty()) item { Text("No matching devices. Tap Paired devices or allow Nearby devices, then Find BTR13. If still empty, share Diagnostics.") }
+     items(visible,key = { it.address }) { d ->
       Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),verticalArrangement = Arrangement.spacedBy(8.dp)) {
-       Text(d.name,style = MaterialTheme.typography.titleMedium)
+       Text(d.name + if (Protocol.isBtr13(d.name)) " • BTR13 match" else "",style = MaterialTheme.typography.titleMedium)
        Text((if(d.bonded) "Paired" else "Nearby") + (d.rssi?.let { " • $it dBm" } ?: ""),style = MaterialTheme.typography.bodySmall)
        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Button(onClick = { c.connect(d) }) { Text("Connect BLE") }; OutlinedButton(onClick = { c.inspectClassic(d) }) { Text("Inspect Classic") } }
       } }
