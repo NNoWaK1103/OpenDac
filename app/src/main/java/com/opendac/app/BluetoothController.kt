@@ -22,6 +22,8 @@ class BluetoothController(private val context: Context) {
  var devices by mutableStateOf(listOf<Device>()); private set
  var status by mutableStateOf("Ready"); private set
  var scanning by mutableStateOf(false); private set
+ var showAllNearby by mutableStateOf(false)
+ private var scanCount = 0
  var connected by mutableStateOf(false); private set
  var battery by mutableStateOf<Int?>(null); private set
  var firmware by mutableStateOf<String?>(null); private set
@@ -29,39 +31,55 @@ class BluetoothController(private val context: Context) {
  var logs by mutableStateOf(listOf<String>()); private set
  data class Device(val name: String,val address: String,val bonded: Boolean,val rssi: Int?,val device: BluetoothDevice)
  private fun log(message: String) { logs = (logs + "${SystemClock.elapsedRealtime()}ms  $message").takeLast(1200) }
- private fun allowed() = permissions().all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+ private fun granted(permission: String) = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+ fun canConnect() = Build.VERSION.SDK_INT < 31 || granted(Manifest.permission.BLUETOOTH_CONNECT)
+ fun canScan() = canConnect() && (if (Build.VERSION.SDK_INT >= 31) granted(Manifest.permission.BLUETOOTH_SCAN) else granted(Manifest.permission.ACCESS_FINE_LOCATION))
+ fun permissionResult() { log("Permissions: connect=$" + "{canConnect()} scan=$" + "{canScan()}"); refreshPaired() }
  private fun ready(): Boolean {
   if (closed) return false
-  if (!allowed()) { status = "Bluetooth permission required"; return false }
-  if (adapter?.isEnabled != true) { status = "Turn Bluetooth on in Android settings"; return false }
+  if (!canConnect()) { status = "Allow Nearby devices in Android permissions"; log(status); return false }
+  if (adapter?.isEnabled != true) { status = "Turn Bluetooth on in Android settings"; log(status); return false }
   return true
  }
  fun permissions(): Array<String> = if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
  private fun add(device: BluetoothDevice,advertised: String? = null,rssi: Int? = null) {
-  val name = advertised?.takeIf(Protocol::isBtr13) ?: device.name ?: advertised ?: "Unknown"
-  if (!Protocol.isBtr13(name)) return
+  val bonded = device.bondState == BluetoothDevice.BOND_BONDED
+  val alias = if (Build.VERSION.SDK_INT >= 30) device.alias else null
+  val nativeName = device.name
+  val name = listOf(advertised,nativeName,alias).firstOrNull(Protocol::isBtr13) ?: alias ?: nativeName ?: advertised ?: "Unnamed Bluetooth device"
   val old = devices.firstOrNull { it.address == device.address }
-  val item = Device(name,device.address,device.bondState == BluetoothDevice.BOND_BONDED,rssi ?: old?.rssi,device)
-  devices = (devices.filterNot { it.address == item.address } + item).sortedByDescending { it.bonded }
+  if (old == null && !bonded && !Protocol.isBtr13(name) && devices.count { !it.bonded } >= 100) return
+  val item = Device(name,device.address,bonded,rssi ?: old?.rssi,device)
+  val next = (devices.filterNot { it.address == item.address } + item).sortedWith(compareByDescending<Device> { Protocol.isBtr13(it.name) }.thenByDescending { it.bonded }.thenBy { it.name })
+  if (next != devices) devices = next
  }
  fun refreshPaired() {
   if (!ready()) return
-  try { adapter?.bondedDevices?.forEach { add(it) }; log("Paired BTR13 candidates: ${devices.count { it.bonded }}") }
-  catch (e: SecurityException) { status = "Bluetooth permission revoked" }
+  try {
+   val paired = adapter?.bondedDevices.orEmpty()
+   val addresses = paired.map { it.address }.toSet()
+   devices = devices.filter { !it.bonded || it.address in addresses }
+   paired.forEach { add(it) }
+   val matches = devices.count { it.bonded && Protocol.isBtr13(it.name) }
+   status = "Paired: ${paired.size} • BTR13 matches: $matches"
+   log(status)
+  } catch (e: SecurityException) { status = "Bluetooth permission revoked"; log(status) }
  }
  fun scan() {
   if (!ready()) return
   stopScan(); stopSdp(); refreshPaired()
-  val scanner = adapter?.bluetoothLeScanner ?: run { status = "BLE scan unavailable"; return }
+  if (!canScan()) { status = "Scan permission needed; paired devices still available"; log(status); return }
+  scanCount = 0
+  val scanner = adapter?.bluetoothLeScanner ?: run { status = "BLE scan unavailable; select a paired device"; log(status); return }
   val cb = object : ScanCallback() {
-   override fun onScanResult(callbackType: Int,result: ScanResult) { handler.post { if (scanCallback === this && allowed()) add(result.device,result.scanRecord?.deviceName,result.rssi) } }
+   override fun onScanResult(callbackType: Int,result: ScanResult) { handler.post { if (scanCallback === this && canScan()) { scanCount++; try { add(result.device,result.scanRecord?.deviceName,result.rssi) } catch (e: SecurityException) { log("Scan permission revoked"); stopScan() } } } }
    override fun onBatchScanResults(results: MutableList<ScanResult>) { results.forEach { onScanResult(0,it) } }
    override fun onScanFailed(errorCode: Int) { handler.post { if (scanCallback === this) { stopScan(); status = "Scan failed ($errorCode)"; log(status) } } }
   }
   scanCallback = cb
   try {
-   scanner.startScan(cb); scanning = true; status = "Scanning for BTR13"; log("BLE scan started")
-   handler.postDelayed({ if (scanCallback === cb) { stopScan(); if (!connected) status = "Scan finished • ${devices.size} candidates" } },12000)
+   scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), cb); scanning = true; status = "Scanning • paired devices available below"; log("BLE scan started")
+   handler.postDelayed({ if (scanCallback === cb) { stopScan(); status = "Scan finished • $scanCount advertisements, ${devices.count { it.bonded }} paired, ${devices.count { Protocol.isBtr13(it.name) }} BTR13 matches"; log(status) } },12000)
   } catch (e: Exception) { stopScan(); status = "Scan unavailable: ${e.javaClass.simpleName}"; log(status) }
  }
  fun stopScan() { scanCallback?.let { try { adapter?.bluetoothLeScanner?.stopScan(it) } catch (_: Exception) {} }; scanCallback = null; scanning = false }
@@ -161,6 +179,6 @@ class BluetoothController(private val context: Context) {
    } else { stopSdp(); status = "Classic SDP request rejected"; log(status) }
   } catch (e: Exception) { stopSdp(); status = "SDP failed: ${e.javaClass.simpleName}"; log(status) }
  }
- fun report(): String = "OpenDAC 0.1.0 • Android ${Build.VERSION.SDK_INT}\nRead-only Bluetooth diagnostics; no device addresses included.\n" + logs.joinToString("\n")
+ fun report(): String = "OpenDAC 0.1.1 • Android ${Build.VERSION.SDK_INT}\nRead-only Bluetooth diagnostics; no device addresses included.\n" + logs.joinToString("\n")
  fun close() { closed = true; stopScan(); stopSdp(); disconnect(); handler.removeCallbacksAndMessages(null) }
 }
